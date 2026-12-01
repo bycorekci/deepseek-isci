@@ -1,0 +1,7 @@
+# Runtime state: never commit
+config/
+sessions/
+venv/
+node/node_modules/
+node/package-lock.json
+.DS_Store

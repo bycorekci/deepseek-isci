@@ -1,0 +1,11 @@
+python-docx
+openpyxl
+python-pptx
+pypdf
+pdfplumber
+reportlab
+pandas
+markitdown
+pillow
+requests
+beautifulsoup4

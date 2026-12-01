@@ -1,0 +1,249 @@
+#!/bin/bash
+# ds — DeepSeek V4.1 Flash işçisine emir gönderir (Claude Code + DeepSeek backend).
+# bash 3.2 uyumlu (macOS varsayılanı).
+set -o pipefail
+
+# Kök: DS_HOME, yoksa betiğin gerçek konumunun bir üstü (symlink'ler çözülür).
+self="$0"
+while [ -L "$self" ]; do l=$(readlink "$self"); case "$l" in /*) self="$l";; *) self="$(dirname "$self")/$l";; esac; done
+ROOT="${DS_HOME:-$(cd "$(dirname "$self")/.." && pwd -P)}"
+CONF="$ROOT/config"
+SESS="$ROOT/sessions"
+KC_SERVICE="deepseek-isci"
+# Sadece playwright MCP; plugin'lerdeki OAuth MCP'leri (Gmail, Slack…) yüklenmez. Hepsi için: DS_TUM_MCP=1
+if [ "${DS_TUM_MCP:-0}" = 1 ]; then MCP_ARGS=(); else MCP_ARGS=(--strict-mcp-config --mcp-config "$CONF/mcp.json"); fi
+# deepseek-flash fiyatı, $ / 1M token (yoğun saat; gece %50 indirimli)
+P_IN=0.30; P_CACHE=0.006; P_OUT=1.20
+
+die(){ printf 'ds: %s\n' "$*" >&2; exit 1; }
+
+usage(){ cat <<'EOF'
+ds — DeepSeek işçisine emir ver
+
+  ds "görev"                  yeni iş başlat, sonucu yazdır
+  ds -f prompt.md             görevi dosyadan oku (- = stdin)
+  ds -c <iş|son> "ek emir"    önceki işe devam et (aynı hafıza)
+  ds -d <klasör> "görev"      işçiye bir klasöre okuma/yazma izni ver (tekrarlanabilir)
+  ds -n <ad> "görev"          iş klasörüne isim ver
+  ds -t <sayı> "görev"        en fazla tur sayısı
+  ds -v "görev"               canlı akışı göster
+  ds --serbest "görev"        tam yetki (izin/sandbox yok) — dikkat
+  ds --json "görev"           sonuç yerine özet JSON yazdır
+
+  ds izle [iş]                işi canlı izle (varsayılan: son)
+  ds goster [iş]              işin son çıktısını yazdır
+  ds liste [N]                son N işi listele (maliyetle)
+  ds yol [iş]                 iş klasörünün yolunu yazdır
+  ds sohbet                   bulunduğun klasörde etkileşimli işçi aç
+  ds bakiye                   DeepSeek bakiyesini göster
+  ds plugin ...               işçinin plugin yöneticisi (claude plugin ...)
+  ds claude ...               işçi ayarlarıyla ham claude komutu
+EOF
+}
+
+find_claude(){
+  if [ -n "${DS_CLAUDE:-}" ]; then echo "$DS_CLAUDE"; return 0; fi
+  local b
+  b=$(ls -d "$HOME/Library/Application Support/Claude/claude-code/"*/*/claude.app/Contents/MacOS/claude 2>/dev/null | sort -V | tail -1)
+  if [ -n "$b" ] && [ -x "$b" ]; then echo "$b"; return 0; fi
+  b=$(command -v claude 2>/dev/null) && { echo "$b"; return 0; }
+  return 1
+}
+
+get_key(){
+  security find-generic-password -s "$KC_SERVICE" -a "$USER" -w 2>/dev/null || printf '%s' "${DEEPSEEK_API_KEY:-}"
+}
+
+# Temiz ortamda çalıştır: bu oturumun Claude/Anthropic değişkenleri işçiye sızmasın.
+wenv(){
+  env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" SHELL=/bin/zsh \
+    PATH="$ROOT/venv/bin:$ROOT/node/node_modules/.bin:$ROOT/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    NODE_PATH="$ROOT/node/node_modules" VIRTUAL_ENV="$ROOT/venv" \
+    TERM="${TERM:-xterm-256color}" LANG="${LANG:-en_US.UTF-8}" \
+    TMPDIR="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo /tmp/)" \
+    CLAUDE_CONFIG_DIR="$CONF" ANTHROPIC_AUTH_TOKEN="${KEY:-}" \
+    DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    "$@"
+}
+
+slugify(){
+  python3 -I -c 'import sys,re,unicodedata as u
+s=sys.argv[1][:200].translate(str.maketrans("çğıöşüÇĞİÖŞÜ","cgiosuCGIOSU"))
+s=u.normalize("NFKD",s).encode("ascii","ignore").decode().lower()
+s=re.sub(r"[^a-z0-9]+","-",s).strip("-")[:40].rstrip("-")
+print(s or "is")' "$1"
+}
+
+resolve_session(){
+  local x="${1:-son}" m
+  if [ "$x" = "son" ]; then
+    [ -L "$SESS/son" ] && { (cd "$SESS/son" 2>/dev/null && pwd -P); return; }
+    return 1
+  fi
+  [ -d "$x" ] && { (cd "$x" && pwd -P); return; }
+  [ -d "$SESS/$x" ] && { echo "$SESS/$x"; return; }
+  m=$(ls -d "$SESS"/*"$x"* 2>/dev/null | grep -v '/son$' | tail -1)
+  [ -n "$m" ] && { echo "$m"; return; }
+  return 1
+}
+
+# stream-json → okunur canlı akış
+pretty(){
+  jq -r --unbuffered '
+    def kisa: tostring | gsub("\n"; " ") | .[0:160];
+    if .type=="system" and .subtype=="init" then
+      "▶ model: \(.model) · araç: \(.tools|length) · skill: \((.skills // [])|length) · plugin: \((.plugins // [])|length)"
+    elif .type=="assistant" then
+      (.message.content[]? |
+        if .type=="text" then "💬 " + (.text|kisa)
+        elif .type=="thinking" then "🧠 " + ((.thinking // "")|kisa)
+        elif .type=="tool_use" then "🔧 " + .name + "  " + ((.input.command // .input.file_path // .input.url // .input.pattern // .input.skill // .input.description // .input.prompt // "")|kisa)
+        else empty end)
+    elif .type=="user" then
+      (.message.content[]? | select(type=="object" and .type=="tool_result" and .is_error==true) | "⚠️  " + ((.content|tostring)|kisa))
+    elif .type=="result" then
+      "✅ bitti · \(.num_turns) tur · \((.duration_ms/1000)|floor) sn" + (if .is_error then " · HATA" else "" end)
+    else empty end' 2>/dev/null
+}
+
+stats_jq='
+  def tot(f): ([.modelUsage[]? | f] | add);
+  { in:    (tot(.inputTokens)          // .usage.input_tokens            // 0),
+    cache: (tot(.cacheReadInputTokens) // .usage.cache_read_input_tokens // 0),
+    out:   (tot(.outputTokens)         // .usage.output_tokens           // 0) } as $c
+  # --resume sonrası modelUsage oturum toplamıdır → bu emrin payı = toplam − önceki toplam
+  | (if $c.out >= $prev.out then {in: ([$c.in-$prev.in,0]|max), cache: ([$c.cache-$prev.cache,0]|max), out: ($c.out-$prev.out)} else $c end) as $u
+  | { session_id, num_turns, duration_s: ((.duration_ms // 0)/1000|floor), is_error,
+      tokens: $u, tokens_cum: $c,
+      cost_usd: ((($u.in*$pin) + ($u.cache*$pc) + ($u.out*$po)) / 1000000 * 10000 | round / 10000) }'
+
+cmd_run(){
+  local prompt="" pfile="" name="" cont="" serbest=0 verbose=0 json=0 turns="" sid="" dir n tag d
+  local dirs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--dosya) pfile="$2"; shift 2;;
+      -d|--dizin) [ -d "$2" ] || die "klasör yok: $2"; dirs+=("$(cd "$2" && pwd -P)"); shift 2;;
+      -c|--devam) cont="$2"; shift 2;;
+      -n|--ad) name="$2"; shift 2;;
+      -t|--tur) turns="$2"; shift 2;;
+      -v|--canli) verbose=1; shift;;
+      --serbest) serbest=1; shift;;
+      --json) json=1; shift;;
+      -h|--help|yardim) usage; exit 0;;
+      --) shift; prompt="${prompt:+$prompt }$*"; break;;
+      -*) die "bilinmeyen seçenek: $1 (ds yardim)";;
+      *) prompt="${prompt:+$prompt }$1"; shift;;
+    esac
+  done
+  if [ -n "$pfile" ]; then
+    if [ "$pfile" = "-" ]; then prompt=$(cat); else [ -f "$pfile" ] || die "dosya yok: $pfile"; prompt=$(cat "$pfile"); fi
+  fi
+  if [ -z "$prompt" ] && [ ! -t 0 ]; then prompt=$(cat); fi
+  [ -n "$prompt" ] || { usage; exit 1; }
+
+  KEY=$(get_key); [ -n "$KEY" ] || die "API anahtarı yok. Önce terminalde: ds-anahtar"
+  CLAUDE=$(find_claude) || die "Claude Code bulunamadı (DS_CLAUDE ile yol verebilirsin)"
+
+  if [ -n "$cont" ]; then
+    dir=$(resolve_session "$cont") || die "iş bulunamadı: $cont"
+    sid=$(jq -r '.session_id // empty' "$dir/meta.json")
+    [ -n "$sid" ] || die "bu işin oturum kimliği yok, devam edilemez: $dir"
+    n=$(( $(jq -r '.turns|length' "$dir/meta.json") + 1 ))
+  else
+    dir="$SESS/$(date +%Y-%m-%d_%H%M%S)_$(slugify "${name:-$prompt}")"
+    mkdir -p "$dir/is" || die "klasör açılamadı: $dir"
+    printf '{"turns":[]}\n' > "$dir/meta.json"
+    n=1
+  fi
+  tag=$(printf '%02d' "$n")
+  printf '%s\n' "$prompt" > "$dir/$tag-prompt.md"
+  ln -sfn "$dir" "$SESS/son"
+
+  local args=(-p --output-format stream-json --verbose ${MCP_ARGS[@]+"${MCP_ARGS[@]}"})
+  [ -n "$sid" ] && args+=(--resume "$sid")
+  for d in ${dirs[@]+"${dirs[@]}"}; do args+=(--add-dir "$d"); done
+  [ -n "$turns" ] && args+=(--max-turns "$turns")
+  [ "$serbest" = 1 ] && args+=(--permission-mode bypassPermissions --settings '{"sandbox":{"enabled":false}}')
+
+  local stream="$dir/$tag-stream.jsonl" errlog="$dir/$tag-stderr.log" started
+  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  printf '▶ işçi çalışıyor → %s (%s)\n' "$(basename "$dir")" "$tag" >&2
+  if [ "$verbose" = 1 ]; then
+    (cd "$dir/is" && wenv "$CLAUDE" "${args[@]}" < "$dir/$tag-prompt.md" 2>"$errlog") | tee "$stream" | pretty >&2
+  else
+    (cd "$dir/is" && wenv "$CLAUDE" "${args[@]}" < "$dir/$tag-prompt.md" >"$stream" 2>"$errlog")
+  fi
+
+  local res stats
+  res=$(grep '"type":"result"' "$stream" | tail -1)
+  if [ -z "$res" ]; then
+    printf 'ds: işçi sonuç üretmedi. stderr:\n' >&2; tail -20 "$errlog" >&2
+    grep -h '"type":"assistant"' "$stream" | tail -3 | pretty >&2
+    return 1
+  fi
+  printf '%s' "$res" | jq -r '.result // ""' > "$dir/$tag-cikti.md"
+  cp "$dir/$tag-cikti.md" "$dir/cikti.md"
+  local prev; prev=$(jq -c '.turns[-1] | (.tokens_cum // .tokens // {in:0,cache:0,out:0})' "$dir/meta.json" 2>/dev/null)
+  [ -n "$prev" ] && [ "$prev" != null ] || prev='{"in":0,"cache":0,"out":0}'
+  stats=$(printf '%s' "$res" | jq -c --argjson pin "$P_IN" --argjson pc "$P_CACHE" --argjson po "$P_OUT" --argjson prev "$prev" "$stats_jq")
+  jq --argjson s "$stats" --arg tag "$tag" --arg started "$started" --arg cwd "$dir/is" \
+     '.session_id = ($s.session_id // .session_id) | .cwd = $cwd
+      | .turns += [($s + {tag: $tag, started: $started})]
+      | .total_cost_usd = ([.turns[].cost_usd] | add)' \
+     "$dir/meta.json" > "$dir/meta.json.tmp" && mv "$dir/meta.json.tmp" "$dir/meta.json"
+
+  if [ "$json" = 1 ]; then
+    jq -c --arg dir "$dir" --arg tag "$tag" '{dir: $dir, tag: $tag, session_id, total_cost_usd, last: .turns[-1]}' "$dir/meta.json"
+  else
+    cat "$dir/$tag-cikti.md"
+    printf '%s' "$stats" | jq -r --arg d "$(basename "$dir")" --arg tag "$tag" \
+      '"\n── iş: \($d) [\($tag)] · \(.num_turns) tur · \(.duration_s) sn · girdi \(.tokens.in) + önbellek \(.tokens.cache) / çıktı \(.tokens.out) token · ~$\(.cost_usd)" + (if .is_error then " · HATA" else "" end)' >&2
+  fi
+  case "$(printf '%s' "$res" | jq -r '.result // ""')" in
+    *"Insufficient Balance"*) echo "ds: DeepSeek bakiyesi bitti → https://platform.deepseek.com/top_up (kontrol: ds bakiye)" >&2;;
+    *"Authentication Fails"*|*"invalid"*api*key*) echo "ds: API anahtarı geçersiz → terminalde: ds-anahtar" >&2;;
+  esac
+  printf '%s' "$res" | jq -e '.is_error | not' >/dev/null
+}
+
+cmd_izle(){
+  local dir f
+  dir=$(resolve_session "${1:-son}") || die "iş bulunamadı: ${1:-son}"
+  f=$(ls "$dir"/*-stream.jsonl 2>/dev/null | tail -1); [ -n "$f" ] || die "akış dosyası yok"
+  echo "── $(basename "$dir") · $(basename "$f")" >&2
+  if grep -q '"type":"result"' "$f"; then pretty < "$f"
+  else echo "(canlı — çıkmak için Ctrl-C)" >&2; tail -n +1 -f "$f" | pretty; fi
+}
+
+cmd_goster(){ local dir; dir=$(resolve_session "${1:-son}") || die "iş bulunamadı"; cat "$dir/cikti.md" 2>/dev/null || die "henüz çıktı yok"; }
+cmd_yol(){ resolve_session "${1:-son}" || die "iş bulunamadı"; }
+
+cmd_liste(){
+  local n="${1:-20}" d
+  ls -d "$SESS"/20* >/dev/null 2>&1 || { echo "(henüz iş yok)"; return 0; }
+  ls -d "$SESS"/20* 2>/dev/null | tail -n "$n" | while read -r d; do
+    jq -r --arg d "$(basename "$d")" \
+      '"\($d)  · \(.turns|length) emir · $\((.total_cost_usd // 0)*10000|round/10000)" + (if (.turns|length)>0 and .turns[-1].is_error then " · HATA" else "" end)' \
+      "$d/meta.json" 2>/dev/null || echo "$(basename "$d")  · (yarım)"
+  done
+}
+
+cmd_bakiye(){
+  KEY=$(get_key); [ -n "$KEY" ] || die "API anahtarı yok. Önce: ds-anahtar"
+  printf 'Authorization: Bearer %s\n' "$KEY" | curl -sS -H @- https://api.deepseek.com/user/balance | jq .
+}
+
+case "${1:-}" in
+  izle)   shift; cmd_izle "$@";;
+  goster|göster) shift; cmd_goster "$@";;
+  liste)  shift; cmd_liste "$@";;
+  yol)    shift; cmd_yol "$@";;
+  bakiye) shift; cmd_bakiye;;
+  sohbet) shift; KEY=$(get_key); [ -n "$KEY" ] || die "API anahtarı yok. Önce: ds-anahtar"
+          CLAUDE=$(find_claude) || die "Claude Code bulunamadı"; wenv "$CLAUDE" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} "$@";;
+  plugin|plugins) shift; KEY=$(get_key); CLAUDE=$(find_claude) || die "Claude Code bulunamadı"; wenv "$CLAUDE" plugin "$@";;
+  claude) shift; KEY=$(get_key); CLAUDE=$(find_claude) || die "Claude Code bulunamadı"; wenv "$CLAUDE" "$@";;
+  ""|yardim|-h|--help) usage;;
+  *) cmd_run "$@";;
+esac

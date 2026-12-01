@@ -1,0 +1,14 @@
+#!/bin/bash
+# DeepSeek API anahtarını macOS Keychain'e kaydeder (dosyaya yazılmaz).
+set -o pipefail
+SERVICE="deepseek-isci"
+echo "DeepSeek API anahtarını yapıştır (ekranda görünmez) ve Enter'a bas."
+echo "Anahtar yoksa: https://platform.deepseek.com/api_keys"
+read -rs KEY; echo
+KEY="$(printf '%s' "$KEY" | tr -d '[:space:]')"
+[ -n "$KEY" ] || { echo "Boş girdi, iptal edildi."; exit 1; }
+security add-generic-password -U -a "$USER" -s "$SERVICE" -l "DeepSeek İşçi API anahtarı" -w "$KEY" \
+  || { echo "Keychain'e yazılamadı."; exit 1; }
+echo "✓ Keychain'e kaydedildi ($SERVICE)."
+printf 'Authorization: Bearer %s\n' "$KEY" | curl -sS -H @- https://api.deepseek.com/user/balance \
+  | jq -r 'if .balance_infos then "✓ Anahtar geçerli · bakiye: " + ([.balance_infos[] | "\(.total_balance) \(.currency)"] | join(", ")) + (if .is_available then "" else " · UYARI: bakiye yetersiz" end) else "⚠ Anahtar doğrulanamadı: " + (tostring) end'
